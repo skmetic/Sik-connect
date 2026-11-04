@@ -1,0 +1,199 @@
+#!/usr/bin/env bash
+# sik-connect — expose a local T3 Code server through your own Cloudflare tunnel.
+#
+# T3 Connect = cloudflared on the host + a hosted relay that hands out tunnel
+# addresses. This keeps the cloudflared half and drops the relay: you own the
+# hostname, and devices pair with T3's normal one-time pairing link.
+set -euo pipefail
+
+CONF_DIR="${SIK_CONNECT_HOME:-$HOME/.config/sik-connect}"
+CONF_FILE="$CONF_DIR/config"
+CF_CONFIG="$CONF_DIR/cloudflared.yml"
+UNIT_DIR="$HOME/.config/systemd/user"
+UNIT_NAME="sik-connect.service"
+T3_BIN="${T3_BIN:-$(command -v t3 || echo "$HOME/.t3/bin/t3")}"
+T3_RUNTIME="${T3CODE_HOME:-$HOME/.t3}/userdata/server-runtime.json"
+
+HOSTNAME_FQDN=""; TUNNEL_NAME="sik-connect"; PORT=""
+[[ -f "$CONF_FILE" ]] && source "$CONF_FILE"
+
+die()  { echo "sik-connect: $*" >&2; exit 1; }
+need() { command -v "$1" >/dev/null || die "missing '$1' — $2"; }
+
+local_port() {
+  [[ -n "$PORT" ]] && { echo "$PORT"; return; }
+  if [[ -f "$T3_RUNTIME" ]]; then jq -r .port "$T3_RUNTIME"; else echo 3773; fi
+}
+
+tunnel_id() {
+  cloudflared tunnel list --name "$TUNNEL_NAME" --output json | jq -r '.[0].id // empty'
+}
+
+usage() {
+  cat <<USAGE
+Usage: sik-connect <command>
+
+  init <hostname> [tunnel-name]   one-time setup (e.g. t3.example.com)
+  up                              run the tunnel in the foreground
+  service install|uninstall       keep the tunnel running as a systemd user service
+  pair [--ttl 5m] [--label name] [--scope s ...]
+                                  mint a one-time pairing link for a new device
+  status                          check T3 server, tunnel and public URL
+  quick                           throwaway *.trycloudflare.com tunnel (no domain)
+  down                            remove the tunnel's DNS route and delete it
+USAGE
+}
+
+cmd_init() {
+  local host="${1:-}"; [[ -n "$host" ]] || die "usage: init <hostname> [tunnel-name]"
+  TUNNEL_NAME="${2:-$TUNNEL_NAME}"
+  need cloudflared "install from https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/"
+  need jq "apt install jq"
+  mkdir -p "$CONF_DIR"
+
+  [[ -f "$HOME/.cloudflared/cert.pem" ]] || { echo "→ Cloudflare login (pick the zone for $host)"; cloudflared tunnel login; }
+
+  local id; id="$(tunnel_id)"
+  if [[ -z "$id" ]]; then
+    echo "→ creating tunnel '$TUNNEL_NAME'"
+    cloudflared tunnel create "$TUNNEL_NAME"
+    id="$(tunnel_id)"
+  fi
+  [[ -n "$id" ]] || die "could not determine tunnel id"
+
+  echo "→ routing $host → tunnel $id"
+  cloudflared tunnel route dns --overwrite-dns "$TUNNEL_NAME" "$host"
+
+  printf 'HOSTNAME_FQDN=%q\nTUNNEL_NAME=%q\nPORT=%q\n' "$host" "$TUNNEL_NAME" "$PORT" > "$CONF_FILE"
+  write_cf_config "$id" "$host"
+  echo "✓ configured. Next: sik-connect up   (or: sik-connect service install)"
+}
+
+write_cf_config() {
+  local id="$1" host="$2"
+  # Point at 127.0.0.1 explicitly: T3 may bind a single address via T3CODE_HOST.
+  cat > "$CF_CONFIG" <<YAML
+tunnel: $id
+credentials-file: $HOME/.cloudflared/$id.json
+ingress:
+  - hostname: $host
+    service: http://127.0.0.1:$(local_port)
+  - service: http_status:404
+YAML
+  chmod 600 "$CF_CONFIG"
+}
+
+require_init() {
+  [[ -f "$CF_CONFIG" && -n "$HOSTNAME_FQDN" ]] || die "not set up — run: sik-connect init <hostname>"
+}
+
+check_t3() {
+  curl -fsS -o /dev/null --max-time 3 "http://127.0.0.1:$(local_port)/" 2>/dev/null \
+    || die "no T3 Code server answering on 127.0.0.1:$(local_port) — start the desktop app or 't3 serve'"
+}
+
+cmd_up() {
+  require_init; need cloudflared "see 'init'"; check_t3
+  # Refresh the port in case T3 restarted on a different one.
+  write_cf_config "$(tunnel_id)" "$HOSTNAME_FQDN"
+  echo "→ https://$HOSTNAME_FQDN → 127.0.0.1:$(local_port)"
+  exec cloudflared tunnel --no-autoupdate --config "$CF_CONFIG" run "$TUNNEL_NAME"
+}
+
+cmd_service() {
+  require_init
+  case "${1:-}" in
+    install)
+      mkdir -p "$UNIT_DIR"
+      cat > "$UNIT_DIR/$UNIT_NAME" <<UNIT
+[Unit]
+Description=Sik Connect (Cloudflare tunnel for T3 Code)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=$(readlink -f "$0") up
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target
+UNIT
+      systemctl --user daemon-reload
+      systemctl --user enable --now "$UNIT_NAME"
+      echo "✓ service installed. Logs: journalctl --user -u $UNIT_NAME -f"
+      echo "  (to run before login: loginctl enable-linger \$USER)"
+      ;;
+    uninstall)
+      systemctl --user disable --now "$UNIT_NAME" 2>/dev/null || true
+      rm -f "$UNIT_DIR/$UNIT_NAME"; systemctl --user daemon-reload
+      echo "✓ service removed" ;;
+    *) die "usage: service install|uninstall" ;;
+  esac
+}
+
+cmd_pair() {
+  require_init; check_t3
+  local ttl="5m" label="sik-connect" scopes=()
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --ttl)   ttl="$2"; shift 2 ;;
+      --label) label="$2"; shift 2 ;;
+      --scope) scopes+=(--scope "$2"); shift 2 ;;
+      *) die "unknown option: $1" ;;
+    esac
+  done
+  local out url
+  out="$("$T3_BIN" auth pairing create --ttl "$ttl" --label "$label" \
+         --base-url "https://$HOSTNAME_FQDN" "${scopes[@]}" --json)"
+  url="$(jq -r '.url // .pairUrl // .link // empty' <<<"$out")"
+  if [[ -z "$url" ]]; then   # fall back to building the link ourselves
+    url="https://$HOSTNAME_FQDN/pair#token=$(jq -r .credential <<<"$out")"
+  fi
+  echo "Pairing link (valid $ttl, single use — treat like a password):"
+  echo "  $url"
+  command -v qrencode >/dev/null && qrencode -t ANSIUTF8 "$url" || true
+  echo "On the other device: Add environment → paste the link."
+}
+
+cmd_status() {
+  local port; port="$(local_port)"
+  if curl -fsS -o /dev/null --max-time 3 "http://127.0.0.1:$port/"; then echo "✓ T3 server   127.0.0.1:$port"
+  else echo "✗ T3 server   nothing on 127.0.0.1:$port"; fi
+  if systemctl --user is-active --quiet "$UNIT_NAME" 2>/dev/null; then echo "✓ service     $UNIT_NAME active"
+  elif pgrep -f "cloudflared.*$CF_CONFIG" >/dev/null; then echo "✓ tunnel      running (foreground)"
+  else echo "✗ tunnel      not running"; fi
+  if [[ -n "$HOSTNAME_FQDN" ]]; then
+    local code; code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 8 "https://$HOSTNAME_FQDN/" || true)"
+    [[ "$code" =~ ^(2|3) ]] && echo "✓ public URL  https://$HOSTNAME_FQDN ($code)" \
+                            || echo "✗ public URL  https://$HOSTNAME_FQDN (HTTP ${code:-none})"
+  else echo "– public URL  not configured (run init)"; fi
+}
+
+cmd_quick() {
+  need cloudflared "see 'init'"; check_t3
+  echo "→ quick tunnel to 127.0.0.1:$(local_port) — URL appears below (random, temporary)"
+  echo "  then run: t3 auth pairing create --base-url <that url>"
+  exec cloudflared tunnel --no-autoupdate --url "http://127.0.0.1:$(local_port)"
+}
+
+cmd_down() {
+  require_init
+  systemctl --user disable --now "$UNIT_NAME" 2>/dev/null || true
+  cloudflared tunnel cleanup "$TUNNEL_NAME" || true
+  cloudflared tunnel delete "$TUNNEL_NAME"
+  echo "✓ tunnel deleted. Remove the CNAME for $HOSTNAME_FQDN in the Cloudflare dashboard."
+  rm -f "$CONF_FILE" "$CF_CONFIG"
+}
+
+case "${1:-}" in
+  init) shift; cmd_init "$@" ;;
+  up) cmd_up ;;
+  service) shift; cmd_service "$@" ;;
+  pair) shift; cmd_pair "$@" ;;
+  status) cmd_status ;;
+  quick) cmd_quick ;;
+  down) cmd_down ;;
+  ""|-h|--help|help) usage ;;
+  *) usage; exit 1 ;;
+esac
