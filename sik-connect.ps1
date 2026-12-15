@@ -327,7 +327,8 @@ function Cmd-Down {
 }
 
 $cmd  = if ($args.Count -ge 1) { [string]$args[0] } else { '' }
-$rest = if ($args.Count -ge 2) { [string[]]$args[1..($args.Count - 1)] } else { [string[]]@() }
+[string[]]$rest = @()
+if ($args.Count -ge 2) { $rest = $args[1..($args.Count - 1)] }
 
 switch ($cmd) {
     'init'    { Cmd-Init $rest }
